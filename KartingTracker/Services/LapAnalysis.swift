@@ -74,6 +74,13 @@ struct SessionAnalysis {
     let laps: [LapTrace]
     /// Lateral vs. accel/brake G at 10 Hz while on track, for the G-G diagram
     let gg: [GGPoint]
+    /// Lap paths drawn from the gyro and GPS together (see TrackFusion), not GPS alone
+    let fusedPaths: Bool
+    /// Steering angle analysis, when the phone was on the steering wheel
+    let steering: SteeringAnalysis?
+    /// Sector boundaries (s from the lap start) found by the gyro's corner
+    /// pattern, so every lap is split at the same points of the track
+    private let sectorMarks: [Int: [Double]]
 
     /// Laps that count for bests (formation laps don't)
     var timedLaps: [LapTrace] { laps.filter(\.kind.countsForBest) }
@@ -81,7 +88,8 @@ struct SessionAnalysis {
 
     /// Laps found again from the raw data (sessions saved before lap windows were stored).
     init?(recording: SessionFile, gate: Gate?) {
-        guard let detection = LapDetector.detect(recording.gps, gate: gate) else { return nil }
+        guard let detection = LapDetector.detect(recording.gps, gate: gate,
+                                                 yaw: YawTrace(recording: recording)) else { return nil }
         self.init(recording: recording, windows: LapWindow.practice(detection))
     }
 
@@ -90,16 +98,34 @@ struct SessionAnalysis {
         let gps = recording.gps
             .filter { $0.hAcc >= 0 && $0.hAcc <= LapDetector.maxAccuracy }
             .sorted { $0.t < $1.t }
+        let allGPS = recording.gps.filter { $0.hAcc >= 0 }.sorted { $0.t < $1.t }
         let motion = recording.motion.sorted { $0.t < $1.t }
         let kart = KartMotion(motion: motion, gps: gps)
+        let yaw = YawTrace(recording: recording)
         let sorted = windows.sorted { $0.start < $1.start }
         let numbers = sorted.numbersInKind
 
-        laps = sorted.indices.compactMap { i in
-            Self.trace(number: i + 1, kind: sorted[i].kind, numberInKind: numbers[i],
-                       from: sorted[i].start, to: sorted[i].end, gps: gps, kart: kart)
+        let paths = yaw.map { TrackFusion.laps(sorted.map { ($0.start, $0.end) }, gps: allGPS, yaw: $0) }
+        var fused = false
+        let traces: [LapTrace] = sorted.indices.compactMap { i in
+            let w = sorted[i]
+            if let path = paths?[i] {
+                fused = true
+                return Self.trace(number: i + 1, kind: w.kind, numberInKind: numbers[i],
+                                  start: w.start, end: w.end, path: path, gps: allGPS, kart: kart)
+            }
+            return Self.trace(number: i + 1, kind: w.kind, numberInKind: numbers[i],
+                              from: w.start, to: w.end, gps: gps, kart: kart)
         }
-        gg = Self.ggPoints(kart, laps: laps.filter(\.kind.countsForBest))
+        laps = traces
+        fusedPaths = fused
+        sectorMarks = yaw.map { Self.gyroSectorMarks(traces, yaw: $0) } ?? [:]
+        gg = Self.ggPoints(kart, laps: traces.filter(\.kind.countsForBest))
+        steering = yaw.flatMap { yaw in
+            SteeringTrace(recording: recording, yaw: yaw).flatMap {
+                SteeringAnalysis(steering: $0, yaw: yaw, laps: traces, gps: allGPS)
+            }
+        }
     }
 
     // MARK: Sectors
@@ -107,8 +133,30 @@ struct SessionAnalysis {
     /// Sector times of a lap; sectors split the lap into equal parts by distance.
     func sectorTimes(_ lap: LapTrace) -> [Double] {
         let n = Self.sectorCount
-        let marks = (0...n).map { lap.value(\.time, atFraction: Double($0) / Double(n)) }
+        let marks = sectorMarks[lap.number]
+            ?? (0...n).map { lap.value(\.time, atFraction: Double($0) / Double(n)) }
         return zip(marks.dropFirst(), marks).map { $0 - $1 }
+    }
+
+    /// Splits the best lap into equal distances, then finds when every other
+    /// lap passes those same points from the gyro's corner pattern. Laps where
+    /// a point doesn't match are left to the distance split.
+    private static func gyroSectorMarks(_ laps: [LapTrace], yaw: YawTrace) -> [Int: [Double]] {
+        let n = sectorCount
+        guard let best = laps.filter(\.kind.countsForBest).min(by: { $0.time < $1.time }) else { return [:] }
+        let points = (1..<n).map { best.start + best.value(\.time, atFraction: Double($0) / Double(n)) }
+        var marks: [Int: [Double]] = [:]
+        for lap in laps {
+            let scale = lap.time / best.time
+            let inner = points.map { p -> Double? in
+                lap.number == best.number ? p : GyroLaps.samePoint(as: p, near: lap.start + (p - best.start) * scale, yaw: yaw)
+            }
+            let found = inner.compactMap { $0 }.map { $0 - lap.start }
+            guard found.count == inner.count, zip(found, found.dropFirst()).allSatisfy({ $0 < $1 }),
+                  let first = found.first, let last = found.last, first > 0, last < lap.time else { continue }
+            marks[lap.number] = [0] + found + [lap.time]
+        }
+        return marks
     }
 
     var bestSectors: [Double] {
@@ -161,6 +209,33 @@ struct SessionAnalysis {
                                      lonG: g.lon, latG: g.lat))
         }
         return LapTrace(number: number, kind: kind, numberInKind: numberInKind ?? number,
+                        start: start, end: end, points: points)
+    }
+
+    /// A lap from a fused path (TrackFusion): position 5 times a second. Distance
+    /// is GPS speed added up over time, which is steadier lap to lap than the
+    /// length of the drawn path.
+    static func trace(number: Int, kind: LapKind, numberInKind: Int, start: Double, end: Double,
+                      path: [TrackFusion.Point], gps: [GPSSample], kart: KartMotion?) -> LapTrace? {
+        guard path.count >= 3 else { return nil }
+        let times = gps.map(\.t)
+        var distance = 0.0
+        var points: [TracePoint] = []
+        for (i, p) in path.enumerated() {
+            if i > 0 {
+                let q = path[i - 1]
+                let v0 = TrackFusion.speed(at: q.t, gps, times), v1 = TrackFusion.speed(at: p.t, gps, times)
+                distance += (v0 + v1) / 2 * (p.t - q.t)
+            }
+            let g = kart?.g(around: p.t) ?? {
+                let j = min(max(KartAxes.lowerBound(times, p.t), 0), gps.count - 1)
+                return gpsG(gps, at: j)
+            }()
+            points.append(TracePoint(distance: distance, time: p.t - start, lat: p.lat, lon: p.lon,
+                                     speed: TrackFusion.speed(at: p.t, gps, times),
+                                     lonG: g.lon, latG: g.lat))
+        }
+        return LapTrace(number: number, kind: kind, numberInKind: numberInKind,
                         start: start, end: end, points: points)
     }
 

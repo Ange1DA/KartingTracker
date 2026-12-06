@@ -11,6 +11,9 @@ struct RecordView: View {
     @State private var showSave = false
     /// Seconds left before recording starts, nil when not counting down
     @State private var countdown: Int?
+    /// Where the phone goes, remembered for next time
+    @AppStorage("phoneMount") private var mountRaw = PhoneMount.pocket.rawValue
+    private var mount: PhoneMount { PhoneMount(rawValue: mountRaw) ?? .pocket }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -51,6 +54,18 @@ struct RecordView: View {
                 Text("You can lock the phone, recording continues")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
+                VStack(spacing: 6) {
+                    Picker("Phone", selection: $mountRaw) {
+                        ForEach(PhoneMount.allCases, id: \.self) { m in
+                            Label(m.title, systemImage: m.systemImage).tag(m.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(mount.hint)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button("Start") { countdown = Self.countdownSeconds }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.extraLarge)
@@ -91,7 +106,7 @@ struct RecordView: View {
     private func countdownOverlay(_ left: Int) -> some View {
         VStack(spacing: 24) {
             Spacer()
-            Text("Put the phone away")
+            Text(mount == .steeringWheel ? "Mount the phone on the wheel" : "Put the phone away")
                 .font(.title2.bold())
             Text("\(left)")
                 .font(.system(size: 160, weight: .bold, design: .rounded))
@@ -116,7 +131,7 @@ struct RecordView: View {
     private func startRecording() {
         countdown = nil
         guard !rec.isRecording else { return }
-        rec.start()
+        rec.start(mount: mount)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         AudioServicesPlaySystemSound(1113)   // "begin recording" sound
     }

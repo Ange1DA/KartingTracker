@@ -14,6 +14,7 @@ final class Recorder: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var gps: [GPSSample] = []
     private var imu: [MotionSample] = []
     private var startTime = 0.0
+    private var mount = PhoneMount.pocket
     private var writer: RecordingWriter?
 
     @Published var speedKmh = 0.0
@@ -41,14 +42,17 @@ final class Recorder: NSObject, ObservableObject, CLLocationManagerDelegate {
         super.init()
         lm.delegate = self
         lm.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        lm.activityType = .automotiveNavigation
+        // Not .automotiveNavigation: that can snap positions onto nearby roads,
+        // and a kart track usually isn't a road on the map.
+        lm.activityType = .otherNavigation
         lm.allowsBackgroundLocationUpdates = true
         lm.pausesLocationUpdatesAutomatically = false
         lm.showsBackgroundLocationIndicator = true
         lm.requestWhenInUseAuthorization()
     }
 
-    func start() {
+    func start(mount: PhoneMount) {
+        self.mount = mount
         gps.removeAll(); imu.removeAll()
         recordingID = nil; lastRecording = nil
         peakG = 0; gCalibrated = false
@@ -56,7 +60,7 @@ final class Recorder: NSObject, ObservableObject, CLLocationManagerDelegate {
         fLat = 0; fLon = 0; fTot = 0; tick = 0
         startTime = Date().timeIntervalSince1970
         do {
-            writer = try RecordingWriter(start: startTime)
+            writer = try RecordingWriter(start: startTime, mount: mount)
         } catch {
             writer = nil   // still recorded in memory and saved as one file on Stop
             print("Could not create recording files:", error)
@@ -116,7 +120,7 @@ final class Recorder: NSObject, ObservableObject, CLLocationManagerDelegate {
         UIApplication.shared.isIdleTimerDisabled = false
         isRecording = false
 
-        let file = SessionFile(start: startTime, gps: gps, motion: imu)
+        let file = SessionFile(start: startTime, gps: gps, motion: imu, mount: mount.rawValue)
         if let writer {
             writer.finish(end: Date().timeIntervalSince1970)
             recordingID = writer.id

@@ -37,6 +37,10 @@ struct SessionFile: Codable {
     let start: Double
     let gps: [GPSSample]
     let motion: [MotionSample]
+    /// PhoneMount raw value; missing in recordings made before it was asked
+    var mount: String? = nil
+
+    var phoneMount: PhoneMount { mount.flatMap(PhoneMount.init) ?? .pocket }
 }
 
 // MARK: - CSV format

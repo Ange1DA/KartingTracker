@@ -21,6 +21,7 @@ struct SessionPhases {
     static let minStop = 5.0        // s standing still to count as a stop
     static let driveOff = 3.0       // s above LapDetector.minSpeed to count as driving off
     static let gridSpread = 30.0    // m; stops this close to the race start are on the grid
+    static let mergeGap = 10.0      // s; stops closer together than this (and nearby) are one stop
 
     struct Stop {
         let start, end: Double      // first and last standing-still fix
@@ -35,9 +36,10 @@ struct SessionPhases {
     /// When the kart pulled away from the grid (Unix time)
     let raceStart: Double
     let laps: [LapWindow]
+    var timing: LapTiming = .gps
 
     /// nil when no race start is found (a practice session).
-    static func detect(_ gps: [GPSSample]) -> SessionPhases? {
+    static func detect(_ gps: [GPSSample], yaw: YawTrace? = nil) -> SessionPhases? {
         let pts = gps.filter { $0.hAcc >= 0 && $0.hAcc <= LapDetector.maxAccuracy }
             .sorted { $0.t < $1.t }
         guard let off = driveOffTime(pts) else { return nil }
@@ -48,8 +50,16 @@ struct SessionPhases {
             let stop = stops[i]
             let next = i + 1 < stops.count ? stops[i + 1].start : .infinity
             let after = pts.filter { $0.t >= stop.end && $0.t <= next }
-            guard let d = LapDetector.detect(after, gate: stop.gate) else { return false }
-            return d.crossings.contains { $0 >= stop.end + LapDetector.minLapTime }
+            guard let d = LapDetector.detect(after, gate: stop.gate, yaw: yaw),
+                  let first = d.crossings.first(where: { $0 >= stop.end + LapDetector.minLapTime })
+            else { return false }
+            // A lap from a standing start can't be quicker than the flying laps
+            // after it; if it is, the line isn't really where the kart stopped
+            // (e.g. a stop in the pit lane, passed close by every lap).
+            let later = d.lapTimes.filter { $0 >= LapDetector.minLapTime }
+                .enumerated().filter { d.crossings[$0.offset] >= first }.map(\.element).sorted()
+            guard let typical = later.isEmpty ? nil : later[later.count / 2] else { return true }
+            return first - stop.end >= 0.9 * typical
         }
         guard let raceIndex = starts.last else { return nil }
         let race = stops[raceIndex]
@@ -60,14 +70,16 @@ struct SessionPhases {
         let gridStop = stops[...raceIndex].first { distance(race, $0) <= gridSpread } ?? race
 
         let all = stops.map { ($0.start, $0.end) }
-        let crossings = LapDetector.detect(pts, gate: gate)?.crossings ?? []
+        let detection = LapDetector.detect(gps, gate: gate, yaw: yaw)
+        let crossings = detection?.crossings ?? []
 
         // Qualifying: full laps before the first grid stop
-        let quali = timedLaps(crossings.filter { $0 < gridStop.start }, kind: .qualifying, stops: all)
+        // (not the moment of rolling onto the grid spot, which is right at the line)
+        let quali = timedLaps(crossings.filter { $0 < gridStop.start - 3 }, kind: .qualifying, stops: all)
 
         // Formation: from leaving the grid the first time until stopping there again
         var formation: [LapWindow] = []
-        if gridStop.start < race.start {
+        if gridStop.end + LapDetector.minLapTime < race.start {
             let inner = crossings.filter {
                 $0 > gridStop.end + LapDetector.minLapTime && $0 < race.start - LapDetector.minLapTime
             }
@@ -78,7 +90,8 @@ struct SessionPhases {
         let raceCrossings = [race.end] + crossings.filter { $0 > race.end + LapDetector.minLapTime }
         let raceLaps = timedLaps(raceCrossings, kind: .race, stops: all)
 
-        return SessionPhases(gate: gate, raceStart: race.end, laps: quali + formation + raceLaps)
+        return SessionPhases(gate: gate, raceStart: race.end, laps: quali + formation + raceLaps,
+                             timing: detection?.timing ?? .gps)
     }
 
     /// Laps between consecutive boundaries, leaving out any lap with a stop in it
@@ -133,7 +146,17 @@ struct SessionPhases {
                 close(at: i)
             }
         }
-        return stops   // a stop at the very end (back in the pits) has no departure, so it's dropped
+        // A stop broken by a short roll forward (creeping on the grid) is one stop
+        var merged: [Stop] = []
+        for s in stops {
+            if let last = merged.last, s.start - last.end < mergeGap, distance(last, s) <= gridSpread {
+                merged[merged.count - 1] = Stop(start: last.start, end: s.end, lat: s.lat, lon: s.lon,
+                                                departCourse: s.departCourse)
+            } else {
+                merged.append(s)
+            }
+        }
+        return merged   // a stop at the very end (back in the pits) has no departure, so it's dropped
     }
 
     private static func distance(_ a: Stop, _ b: Stop) -> Double {

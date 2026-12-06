@@ -52,6 +52,10 @@ struct SessionAnalysisView: View {
                 SpeedChart(lap: lap, best: best)
             }
 
+            if let steering = a.steering {
+                steeringSections(a, steering, lap: lap, best: best)
+            }
+
             Section {
                 DeltaChart(points: a.delta(lap, vs: best))
             } header: {
@@ -67,7 +71,9 @@ struct SessionAnalysisView: View {
             } header: {
                 Text("Track map · \(lap.label)")
             } footer: {
-                Text("Red = slow, green = fast. White dots = where braking starts.")
+                Text(a.fusedPaths
+                     ? "Red = slow, green = fast. White dots = where braking starts. Drawn from the gyro and GPS speed, placed with GPS positions."
+                     : "Red = slow, green = fast. White dots = where braking starts.")
             }
 
             Section {
@@ -77,6 +83,45 @@ struct SessionAnalysisView: View {
             } footer: {
                 Text("Every dot is your grip at one moment. The fuller the circle, the more of the kart's grip you use.")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func steeringSections(_ a: SessionAnalysis, _ steering: SteeringAnalysis,
+                                  lap: LapTrace, best: LapTrace) -> some View {
+        // Laps much slower than the best (pit stops, in-laps) would blur the comparison
+        let racing = a.timedLaps.filter { $0.time < best.time * 1.3 }
+
+        Section {
+            SteeringChart(lap: lap, best: best, steering: steering)
+        } header: {
+            Text("Steering")
+        } footer: {
+            Text("Steering wheel angle along the lap: + right, − left.")
+        }
+
+        Section {
+            SteeringTable(laps: racing, best: best, steering: steering)
+        } header: {
+            Text("Steering by lap")
+        } footer: {
+            Text("Corrections: small back-and-forth movements, fewer is smoother. vs best: average difference from your best lap's steering. Understeer: more steering than usual for the same corners (front sliding); negative = less (rear sliding).")
+        }
+
+        Section {
+            SteeringVariationChart(bands: steering.variation(racing))
+        } header: {
+            Text("Steering consistency")
+        } footer: {
+            Text("Line = your average steering, shaded = how much it changes from lap to lap. Wide shading = a corner you drive differently each lap.")
+        }
+
+        Section {
+            SteeringTurnChart(steering: steering)
+        } header: {
+            Text("Steering vs turning")
+        } footer: {
+            Text("Each dot is a moment in a corner. Above the line: more steering than usual for how much the kart turned (understeer). Below: less (oversteer).")
         }
     }
 

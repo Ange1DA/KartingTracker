@@ -18,7 +18,12 @@ struct SaveSessionView: View {
     @State private var confirmDiscard = false
     /// Time laps from the grid stop when a race start was found
     @State private var useGridStart = true
+    @State private var cache = DetectionCache()
     private let phases: SessionPhases?
+    /// The kart's turn rate from the gyro, to time laps by their corners
+    private let yaw: YawTrace?
+    /// Typical GPS accuracy while moving (m)
+    private let gpsAccuracy: Double?
 
     init(recording: SessionFile, recordingID: String?,
          onSaved: @escaping () -> Void, onDiscard: @escaping () -> Void) {
@@ -26,7 +31,11 @@ struct SaveSessionView: View {
         self.recordingID = recordingID
         self.onSaved = onSaved
         self.onDiscard = onDiscard
-        phases = SessionPhases.detect(recording.gps)
+        let yaw = YawTrace(recording: recording)
+        self.yaw = yaw
+        phases = SessionPhases.detect(recording.gps, yaw: yaw)
+        let acc = recording.gps.filter { $0.speed > 3 && $0.hAcc >= 0 }.map(\.hAcc).sorted()
+        gpsAccuracy = acc.isEmpty ? nil : acc[acc.count / 2]
     }
 
     private var name: String { trackName.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -41,13 +50,22 @@ struct SaveSessionView: View {
             .first { LapDetector.isNear($0, recording.gps) }
     }
 
-    private var detection: LapDetection? { LapDetector.detect(recording.gps, gate: savedGate) }
+    /// Recomputed only when the finish line changes (not on every keystroke)
+    private var detection: LapDetection? {
+        let gate = savedGate
+        if let hit = cache.result(for: gate) { return hit }
+        let d = LapDetector.detect(recording.gps, gate: gate, yaw: yaw)
+        cache.store(d, for: gate)
+        return d
+    }
+
+    private var timing: LapTiming? { racePhases?.timing ?? detection?.timing }
 
     private var racePhases: SessionPhases? { useGridStart ? phases : nil }
 
     /// The laps that will be saved
     private var windows: [LapWindow] {
-        racePhases?.laps ?? detection.map(LapWindow.practice) ?? []
+        racePhases?.laps ?? detection.map { LapWindow.practice($0) } ?? []
     }
 
     var body: some View {
@@ -90,15 +108,24 @@ struct SaveSessionView: View {
                                            value: "\(times.count) · best \(formatLap(best))")
                         }
                     }
+                    if let timing, !windows.isEmpty {
+                        LabeledContent("Timed by", value: timing == .gyro ? "Corners (gyro)" : "GPS")
+                    }
+                    if let gpsAccuracy {
+                        LabeledContent("GPS accuracy", value: "±\(Int(gpsAccuracy.rounded())) m")
+                            .foregroundStyle(gpsAccuracy > 10 ? .orange : .primary)
+                    }
                 } header: {
                     Text("Laps")
                 } footer: {
-                    if racePhases != nil {
-                        Text("The kart stopped and then drove a full lap from that spot, so the race started there. Laps are timed from that spot; earlier laps are qualifying.")
-                    } else if !windows.isEmpty {
-                        Text(savedGate != nil
-                             ? "Timed at the finish line saved for this track."
-                             : "Timed at a line picked from this session. Later sessions at this track will reuse it.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        lineFooter
+                        if timing == .gyro {
+                            Text("Lap times come from matching each lap's corners with the gyro, which is far more precise than GPS positions. GPS only places the finish line.")
+                        }
+                        if let gpsAccuracy, gpsAccuracy > 10 {
+                            Text("GPS was weak this session. Give the phone a view of the sky: on the steering wheel or the kart rather than in a pocket.")
+                        }
                     }
                 }
             }
@@ -125,6 +152,16 @@ struct SaveSessionView: View {
         .interactiveDismissDisabled()
     }
 
+    @ViewBuilder private var lineFooter: some View {
+        if racePhases != nil {
+            Text("The kart stopped and then drove a full lap from that spot, so the race started there. Laps are timed from that spot; earlier laps are qualifying.")
+        } else if !windows.isEmpty {
+            Text(savedGate != nil
+                 ? "Timed at the finish line saved for this track."
+                 : "Timed at a line picked from this session. Later sessions at this track will reuse it.")
+        }
+    }
+
     private func save() {
         let s = Session(date: Date(timeIntervalSince1970: recording.start),
                         trackName: name,
@@ -138,5 +175,21 @@ struct SaveSessionView: View {
         s.rawFile = recordingID
         context.insert(s)
         onSaved()
+    }
+}
+
+/// Remembers the last lap detection so typing a track name doesn't redo it.
+private final class DetectionCache {
+    private var gate: Gate??
+    private var value: LapDetection?
+
+    func result(for gate: Gate?) -> LapDetection?? {
+        guard let cached = self.gate, cached == gate else { return nil }
+        return .some(value)
+    }
+
+    func store(_ d: LapDetection?, for gate: Gate?) {
+        self.gate = .some(gate)
+        value = d
     }
 }

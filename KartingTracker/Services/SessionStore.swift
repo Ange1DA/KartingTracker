@@ -19,6 +19,7 @@ enum SessionStore {
         var id: String
         var start: Double
         var end: Double?
+        var mount: String? = nil
     }
 
     static var documents: URL {
@@ -44,7 +45,8 @@ enum SessionStore {
               let meta = try? JSONDecoder().decode(Meta.self, from: data) else { return nil }
         return SessionFile(start: meta.start,
                            gps: readCSV(dir.appendingPathComponent("gps.csv")),
-                           motion: readCSV(dir.appendingPathComponent("motion.csv")))
+                           motion: readCSV(dir.appendingPathComponent("motion.csv")),
+                           mount: meta.mount)
     }
 
     /// Reads a CSV file written by RecordingWriter. Skips rows that don't parse,
@@ -120,7 +122,7 @@ enum SessionStore {
                             trackName: "Recovered session",
                             notes: "Recovered automatically: this recording was never saved.")
             s.rawFile = id
-            s.applyLaps(from: recording.gps)
+            s.applyLaps(from: recording)
             context.insert(s)
         }
     }

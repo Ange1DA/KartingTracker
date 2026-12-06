@@ -68,10 +68,11 @@ extension Session {
 
     /// Times the laps of a recording: from the grid stop when a race start is
     /// found (and `useGridStart`), otherwise at `gate` or a line picked from the trace.
-    func applyLaps(from gps: [GPSSample], gate: Gate? = nil, useGridStart: Bool = true) {
-        if useGridStart, let phases = SessionPhases.detect(gps) {
+    func applyLaps(from recording: SessionFile, gate: Gate? = nil, useGridStart: Bool = true) {
+        let yaw = YawTrace(recording: recording)
+        if useGridStart, let phases = SessionPhases.detect(recording.gps, yaw: yaw) {
             applyLaps(phases.laps, gate: phases.gate)
-        } else if let detection = LapDetector.detect(gps, gate: gate) {
+        } else if let detection = LapDetector.detect(recording.gps, gate: gate, yaw: yaw) {
             applyLaps(detection)
         }
     }
